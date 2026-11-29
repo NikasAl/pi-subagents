@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it } from "vitest";
-import { runChild } from "../src/subagents/child.ts";
+import { runChild, shouldRespawn, type ChildRunResult } from "../src/subagents/child.ts";
 import { attemptLogFilePath, parseToolLogValue, resolveToolLogSetting, startAttemptToolLog } from "../src/subagents/toollog.ts";
 import { formatSingleResult, type AttemptRecord, type RoleRunResult } from "../src/subagents/tool.ts";
 
@@ -27,6 +27,23 @@ function fakeChild(lines: Array<Record<string, unknown>>): { command: string; ba
 
 const SECRET_ARGS = "echo SECRET-ARGS-MARKER";
 const SECRET_RESULT = "SECRET-RESULT-MARKER";
+
+function baseResult(): ChildRunResult {
+        return {
+                exitCode: 0,
+                assistantMessages: [],
+                toolResultCount: 0,
+                toolCalls: [],
+                stderr: "",
+                finalText: null,
+                modelUsed: null,
+                stopReason: null,
+                errorMessage: null,
+                usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 },
+                timedOut: false,
+                aborted: false,
+        };
+}
 
 function standardChildEvents(): Array<Record<string, unknown>> {
         return [
@@ -355,5 +372,65 @@ describe("no leak of tool call bodies into the parent context", () => {
                         aborted: false,
                 });
                 expect(text).not.toContain("tool log");
+        });
+});
+
+describe("finalText only from a cleanly finished run (T18 regression)", () => {
+        // Real-world shape (toollogs 31.10–29.11): the model emits a mid-flight
+        // "toolUse" message with prose ("Now let me check..."), then the provider
+        // dies (429/5xx/exhausted list). The old rule picked that fragment as
+        // finalText, the parent saw "[subagent role=...] done" + a cut-off phrase.
+        const midFlightThenDeath: Array<Record<string, unknown>> = [
+                { type: "session", id: "fake" },
+                {
+                        type: "message_end",
+                        message: {
+                                role: "assistant",
+                                content: [{ type: "text", text: "Now let me check the remaining files:" }],
+                                stopReason: "toolUse",
+                                model: "m1",
+                                provider: "prov",
+                        },
+                },
+                { type: "message_end", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "429: rate limit", model: "m1", provider: "prov" } },
+        ];
+
+        it("does not report a toolUse fragment as finalText when the run dies", async () => {
+                const result = await runChild(fakeChild(midFlightThenDeath), []);
+                expect(result.finalText).toBeNull();
+                expect(result.stopReason).toBe("error");
+                expect(shouldRespawn(result)).toBe(true);
+        });
+
+        it("respawns when the child ends mid-flight with stopReason toolUse and exit 0", async () => {
+                const events: Array<Record<string, unknown>> = [
+                        {
+                                type: "message_end",
+                                message: {
+                                        role: "assistant",
+                                        content: [{ type: "text", text: "Let me now check LiveBench/HLE..." }],
+                                        stopReason: "toolUse",
+                                        model: "m1",
+                                        provider: "prov",
+                                },
+                        },
+                ];
+                const result = await runChild(fakeChild(events), []);
+                expect(result.exitCode).toBe(0);
+                expect(result.finalText).toBeNull();
+                expect(shouldRespawn(result)).toBe(true);
+        });
+
+        it("still reports finalText and no respawn for a clean stop", async () => {
+                const result = await runChild(fakeChild(standardChildEvents()), []);
+                expect(result.finalText).toBe("ALL-DONE");
+                expect(shouldRespawn(result)).toBe(false);
+        });
+
+        it("user aborts never respawn (unchanged semantics)", () => {
+                expect(shouldRespawn({ ...baseResult(), stopReason: "aborted", aborted: true })).toBe(false);
+                expect(shouldRespawn({ ...baseResult(), stopReason: "aborted" })).toBe(false);
+                expect(shouldRespawn({ ...baseResult(), stopReason: "error" })).toBe(true);
+                expect(shouldRespawn({ ...baseResult(), stopReason: "stop", finalText: "done" })).toBe(false);
         });
 });

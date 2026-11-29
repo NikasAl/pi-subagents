@@ -364,7 +364,12 @@ export function runChild(cli: { command: string; baseArgs: string[] }, args: str
                                         const usage = message.usage as Record<string, unknown> | undefined;
                                         addUsage(summary.usage, usage);
                                         addUsage(result.usage, usage);
-                                        if (summary.stopReason !== "aborted" && summary.stopReason !== "error" && text && text.trim()) {
+                                        // Only a message that ended cleanly is a final answer. A "toolUse"
+                                        // message is mid-flight prose (often a preamble like "Now let me
+                                        // check..."); if the run dies right after it (provider 429/5xx,
+                                        // exhausted fallback list, kill), reporting it as finalText produced
+                                        // the "report cut off mid-sentence" bug (observed 31.10–29.11).
+                                        if (summary.stopReason === "stop" && text && text.trim()) {
                                                 result.finalText = text;
                                                 // Physical executor that actually answered, as provider/id.
                                                 result.modelUsed = summary.provider
@@ -408,7 +413,13 @@ export function shouldRespawn(result: ChildRunResult): boolean {
         if (result.finalText && result.finalText.trim()) return false;
         if (result.timedOut) return true;
         if (result.exitCode !== 0) return true;
-        if (result.stopReason === "error" || result.stopReason === "aborted") return result.stopReason === "error";
+        // No final text and the run did not end cleanly: the last assistant
+        // message was mid-flight (e.g. stopReason "toolUse" right before a
+        // provider error, or the model list was exhausted). Never report that
+        // as success — respawn with the next model instead. User aborts are
+        // not a failure.
+        if (result.stopReason === "aborted") return false;
+        if (result.stopReason && result.stopReason !== "stop") return true;
         return false;
 }
 
